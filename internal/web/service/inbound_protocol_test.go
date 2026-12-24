@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
@@ -20,6 +21,9 @@ func TestInboundCanEnableTlsFlow(t *testing.T) {
 	}{
 		{"vless tcp tls", string(model.VLESS), `{"network":"tcp","security":"tls"}`, "", true},
 		{"vless tcp reality", string(model.VLESS), `{"network":"tcp","security":"reality"}`, "", true},
+		{"vless raw tls", string(model.VLESS), `{"network":"raw","security":"tls"}`, "", true},
+		{"vless raw reality", string(model.VLESS), `{"network":"raw","security":"reality"}`, "", true},
+		{"vless raw none no enc", string(model.VLESS), `{"network":"raw","security":"none"}`, "", false},
 		{"vless tcp none no enc", string(model.VLESS), `{"network":"tcp","security":"none"}`, "", false},
 		{"vless ws tls", string(model.VLESS), `{"network":"ws","security":"tls"}`, "", false},
 		{"vless grpc reality", string(model.VLESS), `{"network":"grpc","security":"reality"}`, "", false},
@@ -86,5 +90,63 @@ func TestInboundCanHostFallbacks_StaysTcpOnly(t *testing.T) {
 	}
 	if inboundCanHostFallbacks(nil) {
 		t.Errorf("inboundCanHostFallbacks(nil) = true, want false")
+	}
+}
+
+// xray-core 26.10.31 (#7288) refuses an unknown autoSystemWfpBlockLeak value when the core starts.
+func TestAddInboundRefusesTunWfpBlockLeakTheCoreRefuses(t *testing.T) {
+	tests := []struct{ name, leaks, want string }{
+		{"port zero", `["tcp/0"]`, "unknown autoSystemWfpBlockLeak value: tcp/0"},
+		{"unknown protocol", `["icmp/1"]`, "unknown autoSystemWfpBlockLeak value: icmp/1"},
+		{"named values and ports", `["DNS","windnsclient","misconfigtun","udp/853","tcp/7215"]`, ""},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setupBulkDB(t)
+			_, _, err := (&InboundService{}).AddInbound(&model.Inbound{
+				Enable: true, Port: 18520 + i, Protocol: model.Protocol("tun"),
+				Settings: `{"name":"xray0","autoSystemWfpBlockLeak":` + tc.leaks + `}`,
+			})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("AddInbound = %v, want values the core accepts saved", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("AddInbound = %v, want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// xray-core 26.12.22 (#7460) parses a TUN inbound's guid on every platform when the core starts.
+func TestTunGuidTheCoreRefusesIsRefusedAtSave(t *testing.T) {
+	const want = "invalid guid: xray0, want xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+	save := func(port int, guid string) error {
+		_, _, err := (&InboundService{}).AddInbound(&model.Inbound{
+			Enable: true, Port: port, Protocol: model.Protocol("tun"),
+			Settings: `{"name":"xray0","guid":"` + guid + `"}`,
+		})
+		return err
+	}
+	template := func(guid string) error {
+		return (&XraySettingService{}).CheckXrayConfig(`{"inbounds":[{"tag":"tun-in","protocol":"tun","settings":{"guid":"` + guid + `"}}]}`)
+	}
+
+	setupBulkDB(t)
+	if err := save(18530, "xray0"); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("AddInbound = %v, want one containing %q", err, want)
+	}
+	if err := template("xray0"); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("CheckXrayConfig = %v, want one containing %q", err, want)
+	}
+	for i, guid := range []string{"", "01020304-0506-0708-090A-0b0c0d0e0f10"} {
+		if err := save(18531+i, guid); err != nil {
+			t.Errorf("AddInbound with guid %q = %v, want it saved", guid, err)
+		}
+		if err := template(guid); err != nil {
+			t.Errorf("CheckXrayConfig with guid %q = %v, want it accepted", guid, err)
+		}
 	}
 }

@@ -2,11 +2,14 @@ package tgbot
 
 import (
 	"fmt"
+	"html"
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/eventbus"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
 )
 
 var cachedHostname string
@@ -62,6 +65,17 @@ func (t *Tgbot) isEventEnabled(eventType eventbus.EventType) bool {
 		}
 	}
 	return false
+}
+
+// oneLine keeps a value the panel did not write itself on its own line of an
+// alert: control characters and Unicode line separators become spaces.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == ' ' || r == ' ' {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 func (t *Tgbot) formatEventMessage(e eventbus.Event) string {
@@ -142,12 +156,27 @@ func (t *Tgbot) formatEventMessage(e eventbus.Event) string {
 		}
 		return ""
 
+	case eventbus.EventClientTrafficHigh:
+		data, ok := e.Data.(*eventbus.ClientTrafficData)
+		if !ok {
+			return ""
+		}
+		msg := header + "🚦 " + t.I18nBot("tgbot.messages.clientTrafficHigh",
+			"Limit=="+strconv.Itoa(data.LimitMB), "Minutes=="+strconv.Itoa(data.Minutes))
+		for _, client := range data.Clients {
+			msg += "\n" + html.EscapeString(client.Email) + " — " + common.FormatTraffic(client.Bytes)
+		}
+		if data.More > 0 {
+			msg += "\n" + t.I18nBot("tgbot.messages.clientTrafficMore", "Count=="+strconv.Itoa(data.More))
+		}
+		return msg
+
 	case eventbus.EventLoginAttempt:
 		if data, ok := e.Data.(*eventbus.LoginEventData); ok {
 			if data.Status == "success" {
 				msg := t.I18nBot("tgbot.messages.loginSuccess")
 				msg += t.I18nBot("tgbot.messages.hostname", "Hostname=="+host)
-				msg += t.I18nBot("tgbot.messages.username", "Username=="+data.Username)
+				msg += t.I18nBot("tgbot.messages.username", "Username=="+oneLine(data.Username))
 				msg += t.I18nBot("tgbot.messages.ip", "IP=="+data.IP)
 				msg += t.I18nBot("tgbot.messages.time", "Time=="+data.Time)
 				return msg
@@ -157,7 +186,7 @@ func (t *Tgbot) formatEventMessage(e eventbus.Event) string {
 			if data.Reason != "" {
 				msg += t.I18nBot("tgbot.messages.reason", "Reason=="+data.Reason)
 			}
-			msg += t.I18nBot("tgbot.messages.username", "Username=="+data.Username)
+			msg += t.I18nBot("tgbot.messages.username", "Username=="+oneLine(data.Username))
 			msg += t.I18nBot("tgbot.messages.ip", "IP=="+data.IP)
 			msg += t.I18nBot("tgbot.messages.time", "Time=="+data.Time)
 			return msg

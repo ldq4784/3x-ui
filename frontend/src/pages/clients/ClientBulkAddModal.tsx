@@ -21,7 +21,7 @@ import { FormProvider, useForm, useWatch } from 'react-hook-form';
 import { RandomUtil, SizeFormatter } from '@/utils';
 import { formatInboundLabel } from '@/lib/inbounds/label';
 import { TLS_FLOW_CONTROL, TRAFFIC_RESETS } from '@/schemas/primitives';
-import { DateTimePicker, SelectAllClearButtons } from '@/components/form';
+import { DateTimePicker, SelectAllClearButtons, selectTagRender } from '@/components/form';
 import { FormField } from '@/components/form/rhf';
 import { useClients, type InboundOption } from '@/hooks/useClients';
 import { useFail2banStatusQuery, getLimitIpNotice } from '@/api/queries/useFail2banStatusQuery';
@@ -192,10 +192,12 @@ export default function ClientBulkAddModal({
 
     setSaving(true);
     try {
+      const subIdPrefix = emails.length > 1 ? current.subId : '';
       const payloads = emails.map((email) => ({
+        subIdPrefix: subIdPrefix || undefined,
         client: {
           email,
-          subId: current.subId || RandomUtil.randomLowerAndNum(16),
+          subId: subIdPrefix ? '' : current.subId || RandomUtil.randomLowerAndNum(16),
           id: RandomUtil.randomUUID(),
           password: ss2022Method
             ? RandomUtil.randomShadowsocksPassword(ss2022Method)
@@ -219,11 +221,15 @@ export default function ClientBulkAddModal({
         inboundIds: current.inboundIds,
       }));
       const msg = await bulkCreate(payloads);
+      if (!msg?.success) {
+        messageApi.error(msg?.msg || t('somethingWentWrong'));
+        return;
+      }
       const ok = msg?.obj?.created ?? 0;
       const skipped = msg?.obj?.skipped ?? [];
       const failed = skipped.length;
-      const firstError = skipped[0]?.reason ?? msg?.msg ?? '';
-      if (failed === 0 && msg?.success) {
+      const firstError = skipped[0]?.reason ?? '';
+      if (failed === 0) {
         messageApi.success(t('pages.clients.toasts.bulkCreated', { count: ok }));
       } else {
         messageApi.warning(
@@ -268,6 +274,7 @@ export default function ClientBulkAddModal({
               <Select
                 id={`${uid}-inbounds`}
                 mode="multiple"
+                tagRender={selectTagRender}
                 value={inboundIds}
                 onChange={(v) => methods.setValue('inboundIds', v)}
                 options={inboundOptions}

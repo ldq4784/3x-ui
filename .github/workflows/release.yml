@@ -97,7 +97,7 @@ jobs:
 
           # Download dependencies
           XRAY_VER=$(curl -sf $CURL_RETRY -o /dev/null -w '%{redirect_url}' "https://github.com/XTLS/Xray-core/releases/latest" | sed -n 's#.*/releases/tag/##p')
-          XRAY_VER=${XRAY_VER:-v26.10.21}
+          XRAY_VER=${XRAY_VER:-v26.12.22}
           Xray_URL="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/"
           if [ "${{ matrix.platform }}" == "amd64" ]; then
             fetch "${Xray_URL}Xray-linux-64.zip"
@@ -111,7 +111,6 @@ jobs:
 
           fetch https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
           fetch https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
-
           mv xray xray-linux-${{ matrix.platform }}
 
           case "${{ matrix.platform }}" in
@@ -244,7 +243,7 @@ jobs:
           cd x-ui/bin
 
           XRAY_VER=$(curl -sf $CURL_RETRY -o /dev/null -w '%{redirect_url}' "https://github.com/XTLS/Xray-core/releases/latest" | sed -n 's#.*/releases/tag/##p')
-          XRAY_VER=${XRAY_VER:-v26.10.21}
+          XRAY_VER=${XRAY_VER:-v26.12.22}
           Xray_URL="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/"
 
           if [ "${{ matrix.platform }}" = "arm64" ]; then

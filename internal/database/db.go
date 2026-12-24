@@ -12,20 +12,22 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/config"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/crypto"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/maskcompat"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/outboundcompat"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/random"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/streamcompat"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"github.com/mattn/go-sqlite3"
@@ -36,7 +38,14 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-var db *gorm.DB
+var (
+	db                   *gorm.DB
+	publishedDB          atomic.Pointer[gorm.DB]
+	connectionGeneration atomic.Uint64
+)
+
+// ConnectionGeneration invalidates read histories when InitDB replaces the database pool.
+func ConnectionGeneration() uint64 { return connectionGeneration.Load() }
 
 var backupSQLiteTimeout = 2 * time.Minute
 
@@ -46,13 +55,11 @@ const (
 )
 
 func IsPostgres() bool {
-	if db == nil {
-		return config.GetDBKind() == "postgres"
-	}
-	return db.Name() == "postgres"
+	return config.GetDBKind() == DialectPostgres
 }
 
 func Dialect() string {
+	db := GetDB()
 	if db == nil {
 		return ""
 	}
@@ -77,6 +84,7 @@ func allModels() []any {
 		&model.ClientHwid{},
 		&model.ClientExternalLink{},
 		&model.ClientGroup{},
+		&model.HostGroupClientGroup{},
 		&model.InboundFallback{},
 		&model.Host{},
 		&model.HostTombstone{},
@@ -84,9 +92,22 @@ func allModels() []any {
 		&model.NodeClientIp{},
 		&model.ClientGlobalTraffic{},
 		&model.NodePendingReset{},
+		&model.NodePendingClientDelete{},
+		&model.NodeClientReplica{},
+		&model.NodePendingReplicaRetirement{},
+		&model.NodePendingDepletion{},
 		&model.OutboundSubscription{},
 		&model.SubBalancer{},
 		&model.TuicTrafficReceipt{},
+		&model.XrayTrafficReceipt{},
+		&model.ClientTrafficWindow{},
+		&model.ClientChangeLog{},
+		&model.InboundMoveJob{},
+		&model.InboundMoveCheckpoint{},
+		&model.InboundMoveParticipant{},
+		&model.InboundMoveParticipantAction{},
+		&model.InboundMovePeer{},
+		&model.MasterRouting{},
 	}
 }
 
@@ -140,6 +161,44 @@ func ensureModelColumns(mdl any) error {
 	return nil
 }
 
+func migrateInboundPreserveClientTrafficColumn(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.Inbound{}) || migrator.HasColumn(&model.Inbound{}, "preserve_client_traffic") {
+		return nil
+	}
+	return migrator.AddColumn(&model.Inbound{}, "PreserveClientTraffic")
+}
+
+func migrateNodeClientTrafficDippedWhileFrozenColumn(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.NodeClientTraffic{}) || migrator.HasColumn(&model.NodeClientTraffic{}, "dipped_while_frozen") {
+		return nil
+	}
+	return migrator.AddColumn(&model.NodeClientTraffic{}, "DippedWhileFrozen")
+}
+
+func migrateNodeRenewalColumns(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if migrator.HasTable(&model.NodeClientTraffic{}) && !migrator.HasColumn(&model.NodeClientTraffic{}, "reset_count") {
+		if err := migrator.AddColumn(&model.NodeClientTraffic{}, "ResetCount"); err != nil {
+			return err
+		}
+	}
+	if migrator.HasTable(&model.NodePendingReset{}) && !migrator.HasColumn(&model.NodePendingReset{}, "after_renewal") {
+		return migrator.AddColumn(&model.NodePendingReset{}, "AfterRenewal")
+	}
+	return nil
+}
+
+// Existing nodes start with NULL telemetry until their next successful heartbeat.
+func migrateNodeTelemetryColumn(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.Node{}) || migrator.HasColumn(&model.Node{}, "telemetry") {
+		return nil
+	}
+	return migrator.AddColumn(&model.Node{}, "Telemetry")
+}
+
 func migrateClientKeepAliveRangeColumn() error {
 	migrator := db.Migrator()
 	if !migrator.HasTable(&model.ClientRecord{}) || migrator.HasColumn(&model.ClientRecord{}, "wg_keep_alive_range") {
@@ -148,7 +207,22 @@ func migrateClientKeepAliveRangeColumn() error {
 	return migrator.AddColumn(&model.ClientRecord{}, "KeepAliveRange")
 }
 
+func migrateClientInboundIncarnationColumn() error {
+	migrator := db.Migrator()
+	if !migrator.HasTable(&model.ClientInbound{}) || migrator.HasColumn(&model.ClientInbound{}, "incarnation") {
+		return nil
+	}
+	// Repair legacy rows after the final model schema is in place.
+	return migrator.AddColumn(&model.ClientInbound{}, "Incarnation")
+}
+
 func initModels() error {
+	if err := dropSQLiteClientInboundOwnerGuard(); err != nil {
+		return err
+	}
+	if err := dropSnapshotRevisionTriggers(db); err != nil {
+		return err
+	}
 	if err := migrateClientKeepAliveRangeColumn(); err != nil {
 		return err
 	}
@@ -159,6 +233,18 @@ func initModels() error {
 		return err
 	}
 	if err := migrateInboundExcludeFromSubColumn(); err != nil {
+		return err
+	}
+	if err := migrateInboundPreserveClientTrafficColumn(db); err != nil {
+		return err
+	}
+	if err := migrateNodeClientTrafficDippedWhileFrozenColumn(db); err != nil {
+		return err
+	}
+	if err := migrateNodeRenewalColumns(db); err != nil {
+		return err
+	}
+	if err := migrateNodeTelemetryColumn(db); err != nil {
 		return err
 	}
 	models := allModels()
@@ -232,6 +318,9 @@ func initModels() error {
 	if err := migrateTgIDIndex(); err != nil {
 		return err
 	}
+	if err := dropUnusedClientHwidIndexes(); err != nil {
+		return err
+	}
 	if err := migrateClientTrafficResetColumns(); err != nil {
 		return err
 	}
@@ -244,13 +333,28 @@ func initModels() error {
 	if err := migrateClientEmailLowerIndex(); err != nil {
 		return err
 	}
+	if err := migrateClientInboundReverseIndex(db); err != nil {
+		return err
+	}
+	if err := dropNodePendingDepletionDueIndex(db); err != nil {
+		return err
+	}
 	if IsPostgres() {
 		if err := resyncPostgresSequences(db, models); err != nil {
 			log.Printf("Error resyncing postgres sequences: %v", err)
 			return err
 		}
 	}
-	return nil
+	if err := migrateClientInboundIncarnationColumn(); err != nil {
+		return err
+	}
+	if err := initializeClientInboundIncarnations(db); err != nil {
+		return err
+	}
+	if err := ensureClientInboundOwnerGuard(); err != nil {
+		return err
+	}
+	return migrateSnapshotRevisions(db)
 }
 
 func postgresModelSettled(mdl any) bool {
@@ -287,9 +391,10 @@ func dropLegacyForeignKeys() error {
 }
 
 type sqliteIndexListRow struct {
-	Name   string `gorm:"column:name"`
-	Unique int    `gorm:"column:unique"`
-	Origin string `gorm:"column:origin"`
+	Name    string `gorm:"column:name"`
+	Unique  int    `gorm:"column:unique"`
+	Origin  string `gorm:"column:origin"`
+	Partial int    `gorm:"column:partial"`
 }
 
 func sqliteUniquePortIndexes() (autoIndexes, explicitIndexes []string, err error) {
@@ -448,13 +553,19 @@ func migrateClientResetWeekdayColumns() error {
 	return nil
 }
 
-// AutoMigrate adds the column; this only backfills the NULLs an older SQLite
-// ALTER TABLE leaves behind, so the reaper's predicate never compares to NULL.
+// Backfill the NULLs an older SQLite ALTER TABLE leaves behind. The partial
+// index lets maintenance page marked clients without scanning active clients.
 func migrateSyncOrphanColumns() error {
 	if !db.Migrator().HasColumn(&model.ClientRecord{}, "sync_orphaned_at") {
 		return nil
 	}
-	return db.Exec("UPDATE clients SET sync_orphaned_at = 0 WHERE sync_orphaned_at IS NULL").Error
+	if err := db.Exec("UPDATE clients SET sync_orphaned_at = 0 WHERE sync_orphaned_at IS NULL").Error; err != nil {
+		return err
+	}
+	if err := db.Exec("UPDATE clients SET sync_orphaned_by = 0 WHERE sync_orphaned_by IS NULL").Error; err != nil {
+		return err
+	}
+	return db.Exec("CREATE INDEX IF NOT EXISTS idx_clients_sync_orphan_marked ON clients (id) WHERE sync_orphaned_at > 0").Error
 }
 
 // The client identity checks match emails case-insensitively; without an
@@ -464,6 +575,57 @@ func migrateClientEmailLowerIndex() error {
 		return nil
 	}
 	return db.Exec("CREATE INDEX IF NOT EXISTS idx_clients_email_lower ON clients (LOWER(email))").Error
+}
+
+// PostgreSQL only: SQLite picks this covering index over clients.sub_id in subscription lookups.
+func migrateClientInboundReverseIndex(conn *gorm.DB) error {
+	const indexName = "idx_client_inbounds_inbound_client"
+	if conn.Name() == DialectSQLite {
+		return dropLegacySQLiteClientInboundReverseIndex(conn, indexName)
+	}
+	if conn.Name() != DialectPostgres || conn.Migrator().HasIndex(&model.ClientInbound{}, indexName) {
+		return nil
+	}
+	return conn.Exec("CREATE INDEX IF NOT EXISTS " + indexName + " ON client_inbounds (inbound_id, client_id)").Error
+}
+
+// Drop idx_depletion_due so last_attempt_at updates use PostgreSQL HOT updates (#7659).
+func dropNodePendingDepletionDueIndex(conn *gorm.DB) error {
+	if !conn.Migrator().HasIndex(&model.NodePendingDepletion{}, "idx_depletion_due") {
+		return nil
+	}
+	return conn.Migrator().DropIndex(&model.NodePendingDepletion{}, "idx_depletion_due")
+}
+
+func dropLegacySQLiteClientInboundReverseIndex(conn *gorm.DB, indexName string) error {
+	var indexes []sqliteIndexListRow
+	if err := conn.Raw(`PRAGMA index_list('client_inbounds')`).Scan(&indexes).Error; err != nil {
+		return err
+	}
+	found := false
+	for _, idx := range indexes {
+		if idx.Name == indexName && idx.Unique == 0 && idx.Origin == "c" && idx.Partial == 0 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	var cols []struct {
+		Name string `gorm:"column:name"`
+		Desc int    `gorm:"column:desc"`
+		Coll string `gorm:"column:coll"`
+	}
+	if err := conn.Raw(`SELECT name, "desc", coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno`, indexName).Scan(&cols).Error; err != nil {
+		return err
+	}
+	if len(cols) != 2 ||
+		cols[0].Name != "inbound_id" || cols[0].Desc != 0 || cols[0].Coll != "BINARY" ||
+		cols[1].Name != "client_id" || cols[1].Desc != 0 || cols[1].Coll != "BINARY" {
+		return nil
+	}
+	return conn.Exec(`DROP INDEX IF EXISTS ` + indexName).Error
 }
 
 func migrateHostVerifyPeerCertByNameColumn() error {
@@ -1357,6 +1519,18 @@ func migrateTgIDIndex() error {
 	return db.Migrator().CreateIndex(&model.ClientRecord{}, "TgID")
 }
 
+// Every client_hwids read filters on sub_id, which idx_client_hwids_sub_hash leads with (#7660);
+// AutoMigrate never drops the old indexes, and last_seen's blocks HOT updates on each fetch.
+func dropUnusedClientHwidIndexes() error {
+	for _, name := range []string{"idx_client_hwids_last_seen", "idx_client_hwids_sub_id"} {
+		if err := db.Exec(`DROP INDEX IF EXISTS "` + name + `"`).Error; err != nil {
+			log.Printf("Error dropping unused index %s: %v", name, err)
+			return err
+		}
+	}
+	return nil
+}
+
 // normalizeInboundSubSortIndex lifts legacy zero defaults to 1.
 // Explicit negatives are left alone so primary inbounds can sort first.
 func normalizeInboundSubSortIndex() error {
@@ -1584,7 +1758,7 @@ func runSeeders(isUsersEmpty bool) error {
 	}
 
 	if empty && isUsersEmpty {
-		seeders := []string{"UserPasswordHash", "ClientsTable", "InboundClientsArrayFix", "InboundClientTgIdFix2", "InboundClientSubIdFix", "FreedomFinalRulesReverseFix", "FreedomFinalRulesPrivateEgressBlock", "UppercaseFreedomFinalRulesFix", "InboundRealityFinalmaskTcpStrip", "ApiTokensHash", "LegacyProxySettingsCleanup", "OutboundRemovedKeysFix", "FreedomDomainStrategyFix", "DNSOutboundLegacyKeysFix", "DNSOutboundQTypeZeroFix", "WireguardDomainStrategyFix", "XdnsFinalmaskNamesAddrsFix", "UDPHopClientMaskFix", "HostVerifyPeerCertByNameBoolFix", "HostMihomoX25519Reset", "WireguardPeersToClients", "MtprotoSecretsToClients", "NodeInboundsAdopted", "NodeDownNotified", "ResetIpLimitNoFail2ban"}
+		seeders := []string{"UserPasswordHash", "ClientsTable", "InboundClientsArrayFix", "InboundClientTgIdFix2", "InboundClientSubIdFix", "FreedomFinalRulesReverseFix", "FreedomFinalRulesPrivateEgressBlock", "UppercaseFreedomFinalRulesFix", "FreedomFinalRuleDelayFix", "InboundRealityFinalmaskTcpStrip", "ApiTokensHash", "LegacyProxySettingsCleanup", "SessionSecretRotation", "OutboundRemovedKeysFix", "FreedomDomainStrategyFix", "DNSOutboundLegacyKeysFix", "DNSOutboundQTypeZeroFix", "WireguardDomainStrategyFix", "XdnsFinalmaskNamesAddrsFix", "UDPHopClientMaskFix", "HostVerifyPeerCertByNameBoolFix", "HostMihomoX25519Reset", "WireguardPeersToClients", "MtprotoSecretsToClients", "NodeInboundsAdopted", "NodeDownNotified", "ResetIpLimitNoFail2ban", "ClientGroupNameTrim", "OwnerlessClientHwidPurge", "ClientForwardedPortsBackfill", "OutboundFlatServerFix", "OutboundMultiplexFix", "RefusedStreamValuesFix"}
 		for _, name := range seeders {
 			if err := db.Create(&model.HistoryOfSeeders{SeederName: name}).Error; err != nil {
 				return err
@@ -1689,8 +1863,20 @@ func runSeeders(isUsersEmpty bool) error {
 		}
 	}
 
+	if !slices.Contains(seedersHistory, "FreedomFinalRuleDelayFix") {
+		if err := fixFreedomFinalRuleDelay(); err != nil {
+			return err
+		}
+	}
+
 	if !slices.Contains(seedersHistory, "LegacyProxySettingsCleanup") {
 		if err := clearLegacyProxySettings(); err != nil {
+			return err
+		}
+	}
+
+	if !slices.Contains(seedersHistory, "SessionSecretRotation") {
+		if err := dropPreUpgradeSessionSecret(); err != nil {
 			return err
 		}
 	}
@@ -1737,6 +1923,24 @@ func runSeeders(isUsersEmpty bool) error {
 		}
 	}
 
+	if !slices.Contains(seedersHistory, "OutboundFlatServerFix") {
+		if err := upgradeStoredOutbounds("OutboundFlatServerFix", outboundcompat.FlattenServer); err != nil {
+			return err
+		}
+	}
+
+	if !slices.Contains(seedersHistory, "OutboundMultiplexFix") {
+		if err := upgradeStoredOutbounds("OutboundMultiplexFix", outboundcompat.LiftMux); err != nil {
+			return err
+		}
+	}
+
+	if !slices.Contains(seedersHistory, "RefusedStreamValuesFix") {
+		if err := migrateRefusedStreamValues(); err != nil {
+			return err
+		}
+	}
+
 	if !slices.Contains(seedersHistory, "HostVerifyPeerCertByNameBoolFix") {
 		if err := blankLegacyBoolVerifyPeerCertByName(); err != nil {
 			return err
@@ -1761,6 +1965,24 @@ func runSeeders(isUsersEmpty bool) error {
 		}
 	}
 
+	if !slices.Contains(seedersHistory, "ClientGroupNameTrim") {
+		if err := trimClientGroupNames(); err != nil {
+			return err
+		}
+	}
+
+	if !slices.Contains(seedersHistory, "OwnerlessClientHwidPurge") {
+		if err := purgeOwnerlessClientHwids(); err != nil {
+			return err
+		}
+	}
+
+	if !slices.Contains(seedersHistory, "ClientForwardedPortsBackfill") {
+		if err := backfillClientForwardedPorts(); err != nil {
+			return err
+		}
+	}
+
 	if err := seedHostsFromExternalProxy(); err != nil {
 		return err
 	}
@@ -1778,6 +2000,13 @@ func runSeeders(isUsersEmpty bool) error {
 	}
 
 	if err := backfillEmptyHostGroupIds(); err != nil {
+		return err
+	}
+
+	if err := EnsureClientGroupRows(); err != nil {
+		return err
+	}
+	if err := PruneHostGroupClientGroups(); err != nil {
 		return err
 	}
 
@@ -1851,6 +2080,11 @@ func resetIpLimitsWithoutFail2ban() error {
 	}
 	if slices.Contains(history, "ResetIpLimitNoFail2ban") {
 		return nil
+	}
+
+	// An explicit enforcement choice can change independently of client limits.
+	if _, configured := os.LookupEnv("XUI_ENABLE_FAIL2BAN"); configured {
+		return db.Create(&model.HistoryOfSeeders{SeederName: "ResetIpLimitNoFail2ban"}).Error
 	}
 
 	state, probeErr := fail2banEnforcementState()
@@ -1953,6 +2187,83 @@ func clearLegacyProxySettings() error {
 			return err
 		}
 		return tx.Create(&model.HistoryOfSeeders{SeederName: "LegacyProxySettingsCleanup"}).Error
+	})
+}
+
+// The client editor fills forwardedPorts from the record, which kept the value it was created
+// with; an emptied field now withdraws the forwards, so the record must hold the live spec.
+func backfillClientForwardedPorts() error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		var inbounds []model.Inbound
+		if err := tx.Select("id", "settings").Where("protocol = ?", model.AmneziaWG).Find(&inbounds).Error; err != nil {
+			return err
+		}
+		for _, ib := range inbounds {
+			var parsed struct {
+				Clients []struct {
+					Email          string `json:"email"`
+					ForwardedPorts string `json:"forwardedPorts"`
+				} `json:"clients"`
+			}
+			if json.Unmarshal([]byte(ib.Settings), &parsed) != nil {
+				continue
+			}
+			for _, c := range parsed.Clients {
+				spec := strings.TrimSpace(c.ForwardedPorts)
+				if c.Email == "" || spec == "" {
+					continue
+				}
+				if err := tx.Model(&model.ClientRecord{}).
+					Where("email = ? AND (wg_forwarded_ports IS NULL OR wg_forwarded_ports = '')", c.Email).
+					UpdateColumn("wg_forwarded_ports", spec).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return tx.Create(&model.HistoryOfSeeders{SeederName: "ClientForwardedPortsBackfill"}).Error
+	})
+}
+
+// The HWID gate stored a row for any subId a request named, owned or not; those rows
+// belong to no subscription and only grow the database.
+func purgeOwnerlessClientHwids() error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("sub_id NOT IN (SELECT sub_id FROM clients WHERE sub_id IS NOT NULL)").
+			Delete(&model.ClientHwid{}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&model.HistoryOfSeeders{SeederName: "OwnerlessClientHwidPurge"}).Error
+	})
+}
+
+// The groups page addresses a group by its trimmed name, so a padded stored name listed as
+// its own group while every action on it hit the trimmed one.
+func trimClientGroupNames() error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		var names []string
+		if err := tx.Model(&model.ClientRecord{}).Distinct().Pluck("group_name", &names).Error; err != nil {
+			return err
+		}
+		for _, name := range names {
+			if trimmed := strings.TrimSpace(name); trimmed != name {
+				if err := tx.Model(&model.ClientRecord{}).Where("group_name = ?", name).
+					UpdateColumn("group_name", trimmed).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return tx.Create(&model.HistoryOfSeeders{SeederName: "ClientGroupNameTrim"}).Error
+	})
+}
+
+// Secrets stored before v2.8.3 came from math/rand (a 31-bit clock seed up to v2.1.3);
+// GetSecret draws a crypto/rand one on the next start.
+func dropPreUpgradeSessionSecret() error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("key = ?", "secret").Delete(&model.Setting{}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&model.HistoryOfSeeders{SeederName: "SessionSecretRotation"}).Error
 	})
 }
 
@@ -2274,7 +2585,7 @@ func migrateXdnsFinalmaskShape() error {
 			return err
 		}
 		for _, inbound := range inbounds {
-			if updated, changed := upgradeFinalmasksJSON(inbound.StreamSettings, streamFinalmask, false, maskcompat.UpgradeLegacyXdns); changed {
+			if updated, changed := upgradeJSONParts(inbound.StreamSettings, streamFinalmask, false, maskcompat.UpgradeLegacyXdns); changed {
 				if err := tx.Model(&model.Inbound{}).Where("id = ?", inbound.Id).
 					Update("stream_settings", updated).Error; err != nil {
 					return err
@@ -2286,7 +2597,7 @@ func migrateXdnsFinalmaskShape() error {
 			return err
 		}
 		for _, host := range hosts {
-			if updated, changed := upgradeFinalmasksJSON(host.FinalMask, wholeFinalmask, false, maskcompat.UpgradeLegacyXdns); changed {
+			if updated, changed := upgradeJSONParts(host.FinalMask, wholeDocument, false, maskcompat.UpgradeLegacyXdns); changed {
 				if err := tx.Model(&model.Host{}).Where("id = ?", host.Id).
 					Update("final_mask", updated).Error; err != nil {
 					return err
@@ -2298,7 +2609,7 @@ func migrateXdnsFinalmaskShape() error {
 			return err
 		}
 		for _, sub := range subs {
-			if updated, changed := upgradeFinalmasksJSON(sub.LastFetchedOutbounds, outboundListFinalmasks, false, maskcompat.UpgradeLegacyXdns); changed {
+			if updated, changed := upgradeJSONParts(sub.LastFetchedOutbounds, outboundListFinalmasks, false, maskcompat.UpgradeLegacyXdns); changed {
 				if err := tx.Model(&model.OutboundSubscription{}).Where("id = ?", sub.Id).
 					Update("last_fetched_outbounds", updated).Error; err != nil {
 					return err
@@ -2311,7 +2622,7 @@ func migrateXdnsFinalmaskShape() error {
 			indent bool
 		}{
 			{"xrayTemplateConfig", templateFinalmasks, true},
-			{"subJsonFinalMask", wholeFinalmask, false},
+			{"subJsonFinalMask", wholeDocument, false},
 		} {
 			var setting model.Setting
 			err := tx.Where("key = ?", stored.key).First(&setting).Error
@@ -2321,7 +2632,7 @@ func migrateXdnsFinalmaskShape() error {
 			if err != nil {
 				return err
 			}
-			if updated, changed := upgradeFinalmasksJSON(setting.Value, stored.locate, stored.indent, maskcompat.UpgradeLegacyXdns); changed {
+			if updated, changed := upgradeJSONParts(setting.Value, stored.locate, stored.indent, maskcompat.UpgradeLegacyXdns); changed {
 				if err := tx.Model(&model.Setting{}).Where("key = ?", stored.key).
 					Update("value", updated).Error; err != nil {
 					return err
@@ -2329,6 +2640,76 @@ func migrateXdnsFinalmaskShape() error {
 			}
 		}
 		return tx.Create(&model.HistoryOfSeeders{SeederName: "XdnsFinalmaskNamesAddrsFix"}).Error
+	})
+}
+
+// upgradeStoredOutbounds runs upgrade on the two places the panel keeps whole outbounds, the
+// template and each outbound subscription's cache, and records seederName.
+func upgradeStoredOutbounds(seederName string, upgrade func(map[string]any) bool) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		return upgradeStoredOutboundsTx(tx, seederName, upgrade)
+	})
+}
+
+func upgradeStoredOutboundsTx(tx *gorm.DB, seederName string, upgrade func(map[string]any) bool) error {
+	var setting model.Setting
+	err := tx.Where("key = ?", "xrayTemplateConfig").First(&setting).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if updated, changed := outboundcompat.UpgradeTemplate(setting.Value, upgrade); changed {
+		if err := tx.Model(&model.Setting{}).Where("key = ?", "xrayTemplateConfig").
+			Update("value", updated).Error; err != nil {
+			return err
+		}
+	}
+	var subs []model.OutboundSubscription
+	if err := tx.Select("id", "last_fetched_outbounds").Find(&subs).Error; err != nil {
+		return err
+	}
+	for _, sub := range subs {
+		if updated, changed := outboundcompat.UpgradeList([]byte(sub.LastFetchedOutbounds), upgrade); changed {
+			if err := tx.Model(&model.OutboundSubscription{}).Where("id = ?", sub.Id).
+				Update("last_fetched_outbounds", string(updated)).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Create(&model.HistoryOfSeeders{SeederName: seederName}).Error
+}
+
+// migrateRefusedStreamValues rewrites the stored streams whose values xray-core 26.12.22 (#7564)
+// began to refuse; one of them in any inbound or outbound stops the whole core.
+func migrateRefusedStreamValues() error {
+	upgrade := func(stream any) bool {
+		decoded, _ := stream.(map[string]any)
+		return streamcompat.ReplaceRefusedValues(decoded)
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var inbounds []model.Inbound
+		if err := tx.Select("id", "stream_settings").Find(&inbounds).Error; err != nil {
+			return err
+		}
+		for _, inbound := range inbounds {
+			if updated, changed := upgradeJSONParts(inbound.StreamSettings, wholeDocument, false, upgrade); changed {
+				if err := tx.Model(&model.Inbound{}).Where("id = ?", inbound.Id).
+					Update("stream_settings", updated).Error; err != nil {
+					return err
+				}
+			}
+		}
+		var setting model.Setting
+		err := tx.Where("key = ?", "xrayTemplateConfig").First(&setting).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if updated, changed := upgradeJSONParts(setting.Value, templateInboundStreams, true, upgrade); changed {
+			if err := tx.Model(&model.Setting{}).Where("key = ?", "xrayTemplateConfig").
+				Update("value", updated).Error; err != nil {
+				return err
+			}
+		}
+		return upgradeStoredOutboundsTx(tx, "RefusedStreamValuesFix", outboundcompat.ReplaceRefusedStreamValues)
 	})
 }
 
@@ -2341,7 +2722,7 @@ func migrateUDPHopClientMasks() error {
 			return err
 		}
 		for _, host := range hosts {
-			if updated, changed := upgradeFinalmasksJSON(host.FinalMask, wholeFinalmask, false, maskcompat.UpgradeLegacyUDPHop); changed {
+			if updated, changed := upgradeJSONParts(host.FinalMask, wholeDocument, false, maskcompat.UpgradeLegacyUDPHop); changed {
 				if err := tx.Model(&model.Host{}).Where("id = ?", host.Id).
 					Update("final_mask", updated).Error; err != nil {
 					return err
@@ -2353,7 +2734,7 @@ func migrateUDPHopClientMasks() error {
 			return err
 		}
 		for _, sub := range subs {
-			if updated, changed := upgradeFinalmasksJSON(sub.LastFetchedOutbounds, outboundListFinalmasks, false, maskcompat.UpgradeLegacyUDPHop); changed {
+			if updated, changed := upgradeJSONParts(sub.LastFetchedOutbounds, outboundListFinalmasks, false, maskcompat.UpgradeLegacyUDPHop); changed {
 				if err := tx.Model(&model.OutboundSubscription{}).Where("id = ?", sub.Id).
 					Update("last_fetched_outbounds", updated).Error; err != nil {
 					return err
@@ -2366,7 +2747,7 @@ func migrateUDPHopClientMasks() error {
 			indent bool
 		}{
 			{"xrayTemplateConfig", templateOutboundFinalmasks, true},
-			{"subJsonFinalMask", wholeFinalmask, false},
+			{"subJsonFinalMask", wholeDocument, false},
 		} {
 			var setting model.Setting
 			err := tx.Where("key = ?", stored.key).First(&setting).Error
@@ -2376,7 +2757,7 @@ func migrateUDPHopClientMasks() error {
 			if err != nil {
 				return err
 			}
-			if updated, changed := upgradeFinalmasksJSON(setting.Value, stored.locate, stored.indent, maskcompat.UpgradeLegacyUDPHop); changed {
+			if updated, changed := upgradeJSONParts(setting.Value, stored.locate, stored.indent, maskcompat.UpgradeLegacyUDPHop); changed {
 				if err := tx.Model(&model.Setting{}).Where("key = ?", stored.key).
 					Update("value", updated).Error; err != nil {
 					return err
@@ -2387,9 +2768,9 @@ func migrateUDPHopClientMasks() error {
 	})
 }
 
-// upgradeFinalmasksJSON runs upgrade on the finalmasks locate finds in one stored JSON
+// upgradeJSONParts runs upgrade on the parts locate finds in one stored JSON
 // document, leaving the document byte-for-byte alone when nothing in it changed.
-func upgradeFinalmasksJSON(raw string, locate func(any) []any, indent bool, upgrade func(any) bool) (string, bool) {
+func upgradeJSONParts(raw string, locate func(any) []any, indent bool, upgrade func(any) bool) (string, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return raw, false
 	}
@@ -2419,7 +2800,7 @@ func upgradeFinalmasksJSON(raw string, locate func(any) []any, indent bool, upgr
 	return string(out), true
 }
 
-func wholeFinalmask(doc any) []any { return []any{doc} }
+func wholeDocument(doc any) []any { return []any{doc} }
 
 func streamFinalmask(doc any) []any {
 	stream, _ := doc.(map[string]any)
@@ -2434,6 +2815,17 @@ func outboundListFinalmasks(doc any) []any {
 		finalmasks = append(finalmasks, streamFinalmask(obj["streamSettings"])...)
 	}
 	return finalmasks
+}
+
+func templateInboundStreams(doc any) []any {
+	cfg, _ := doc.(map[string]any)
+	list, _ := cfg["inbounds"].([]any)
+	streams := make([]any, 0, len(list))
+	for _, entry := range list {
+		obj, _ := entry.(map[string]any)
+		streams = append(streams, obj["streamSettings"])
+	}
+	return streams
 }
 
 func templateOutboundFinalmasks(doc any) []any {
@@ -3059,6 +3451,87 @@ func rewriteUppercaseFreedomFinalRules(raw string) (string, bool, error) {
 	return hardened, true, nil
 }
 
+func fixFreedomFinalRuleDelay() error {
+	var setting model.Setting
+	err := db.Model(model.Setting{}).Where("key = ?", "xrayTemplateConfig").First(&setting).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return db.Create(&model.HistoryOfSeeders{SeederName: "FreedomFinalRuleDelayFix"}).Error
+	}
+	if err != nil {
+		return err
+	}
+
+	updated, changed, rErr := rewriteFreedomFinalRuleDelay(setting.Value)
+	if rErr != nil {
+		log.Printf("FreedomFinalRuleDelayFix: skip (invalid xrayTemplateConfig json): %v", rErr)
+		return db.Create(&model.HistoryOfSeeders{SeederName: "FreedomFinalRuleDelayFix"}).Error
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if changed {
+			if err := tx.Model(&model.Setting{}).Where("key = ?", "xrayTemplateConfig").
+				Update("value", updated).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Create(&model.HistoryOfSeeders{SeederName: "FreedomFinalRuleDelayFix"}).Error
+	})
+}
+
+// xray-core 26.11.9 (#7329) renamed finalRules blockDelay to delay and refuses
+// delay or logLevel on a rule that is not a block, which stops the core.
+func rewriteFreedomFinalRuleDelay(raw string) (string, bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return raw, false, nil
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return raw, false, err
+	}
+	outbounds, _ := cfg["outbounds"].([]any)
+	changed := false
+	for _, ob := range outbounds {
+		obj, ok := ob.(map[string]any)
+		if !ok {
+			continue
+		}
+		if proto, _ := obj["protocol"].(string); !strings.EqualFold(proto, "freedom") {
+			continue
+		}
+		settings, _ := obj["settings"].(map[string]any)
+		rules, _ := settings["finalRules"].([]any)
+		for _, r := range rules {
+			rule, ok := r.(map[string]any)
+			if !ok {
+				continue
+			}
+			legacyDelay, hasLegacyDelay := rule["blockDelay"]
+			if action, _ := rule["action"].(string); !strings.EqualFold(action, "block") {
+				for _, key := range []string{"blockDelay", "delay", "logLevel"} {
+					if _, present := rule[key]; present {
+						delete(rule, key)
+						changed = true
+					}
+				}
+				continue
+			}
+			if hasLegacyDelay {
+				delete(rule, "blockDelay")
+				rule["delay"] = legacyDelay
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return raw, false, err
+	}
+	return string(out), true, nil
+}
+
 func hasNonLowercaseFreedomOutbound(raw string) bool {
 	if strings.TrimSpace(raw) == "" {
 		return false
@@ -3190,6 +3663,11 @@ func seedClientsFromInboundJSON() error {
 					continue
 				}
 				model.NormalizeLegacyClientFields(obj)
+				// Releases before 3.1.0 served a client whose JSON carries no
+				// switch; only an explicit false means disabled.
+				if obj["enable"] == nil {
+					obj["enable"] = true
+				}
 				blob, err := json.Marshal(obj)
 				if err != nil {
 					continue
@@ -3210,6 +3688,14 @@ func seedClientsFromInboundJSON() error {
 				if !dup {
 					if err := tx.Create(incoming).Error; err != nil {
 						return err
+					}
+					// gorm default:true drops enable=false on Create — restate (#6478).
+					if !c.Enable {
+						if err := tx.Model(&model.ClientRecord{}).Where("id = ?", incoming.Id).
+							UpdateColumn("enable", false).Error; err != nil {
+							return err
+						}
+						incoming.Enable = false
 					}
 					byEmail[email] = incoming
 					row = incoming
@@ -3288,6 +3774,27 @@ func isTableEmpty(tableName string) (bool, error) {
 }
 
 func InitDB(dbPath string) error {
+	return InitDBBeforePublish(dbPath, nil)
+}
+
+// InitDBBeforePublish initializes a replacement pool and runs finish before
+// making it visible to requests and jobs. If finish fails, the initialized
+// pool is still published so the panel can report the error and recover.
+func InitDBBeforePublish(dbPath string, finish func(*gorm.DB) error) error {
+	return openDB(dbPath, true, nil, finish)
+}
+
+// InitDB completes startup or recovery on a fenced connection before publishing the pool.
+func (l *MaintenanceLease) InitDB(dbPath string, finish func(*gorm.DB) error) error {
+	return openDB(dbPath, true, l, finish)
+}
+
+// OpenInitializedDB opens a pool for routine CLI work while a panel owns the schema.
+func OpenInitializedDB(dbPath string) error {
+	return openDB(dbPath, false, nil, nil)
+}
+
+func openDB(dbPath string, initialize bool, lease *MaintenanceLease, finish func(*gorm.DB) error) error {
 	var gormLogger logger.Interface
 	if config.IsDebug() {
 		gormLogger = logger.New(
@@ -3296,6 +3803,7 @@ func InitDB(dbPath string) error {
 				SlowThreshold:             time.Second,
 				LogLevel:                  logger.Info,
 				IgnoreRecordNotFoundError: true,
+				ParameterizedQueries:      true,
 				Colorful:                  true,
 			},
 		)
@@ -3321,18 +3829,18 @@ func InitDB(dbPath string) error {
 			return err
 		}
 	default:
-		dir := path.Dir(dbPath)
+		dir := filepath.Dir(dbPath)
 		if err = os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		if err = cleanupSQLiteBackupDirs(filepath.Dir(dbPath)); err != nil {
+		if err = cleanupSQLiteBackupDirs(dir); err != nil {
 			log.Printf("clean SQLite backup directories: %v", err)
 		}
 
 		sync := sqliteSynchronous()
 		journal := sqliteJournalMode()
 		dsn := dbPath + "?_journal_mode=" + journal + "&_busy_timeout=10000&_synchronous=" + sync + "&_txlock=immediate"
-		db, err = gorm.Open(sqlite.Open(dsn), c)
+		db, err = gorm.Open(sqlite.Dialector{DriverName: panelSQLiteDriver, DSN: dsn}, c)
 		if err != nil {
 			return err
 		}
@@ -3377,26 +3885,81 @@ func InitDB(dbPath string) error {
 	sqlDB.SetConnMaxLifetime(time.Hour)
 	sqlDB.SetConnMaxIdleTime(30 * time.Minute)
 
-	if err := initModels(); err != nil {
+	if err := runInitHooks(db); err != nil {
 		return err
 	}
-
-	isUsersEmpty, err := isTableEmpty("users")
+	if !initialize {
+		publishedDB.Store(db)
+		connectionGeneration.Add(1)
+		return nil
+	}
+	var finishErr error
+	initializeOn := func(conn *gorm.DB) error {
+		// The schema and seeder helpers use the private handle, never the published pool.
+		pool := db
+		db = conn
+		defer func() { db = pool }()
+		if lease != nil && conn.Name() == DialectPostgres {
+			if _, err := PendingPostgresRestoreForSchema(conn); err != nil {
+				return err
+			}
+		}
+		if err := initModels(); err != nil {
+			return err
+		}
+		isUsersEmpty, err := isTableEmpty("users")
+		if err != nil {
+			return err
+		}
+		if isUsersEmpty {
+			if err := seedRandomSubscriptionPaths(); err != nil {
+				return err
+			}
+		}
+		if err := runSeeders(isUsersEmpty); err != nil {
+			return err
+		}
+		if finish != nil {
+			finishErr = finish(conn)
+		}
+		if lease != nil {
+			return finishErr
+		}
+		return nil
+	}
+	if lease == nil {
+		err = initializeOn(db)
+	} else {
+		err = lease.WithPostgresWork(db, initializeOn)
+	}
 	if err != nil {
 		return err
 	}
-	if isUsersEmpty {
-		if err := seedRandomSubscriptionPaths(); err != nil {
-			return err
-		}
-	}
-	return runSeeders(isUsersEmpty)
+	publishedDB.Store(db)
+	connectionGeneration.Add(1)
+	return finishErr
 }
 
 func normalizeApiTokenCreatedAtSeconds() error {
 	return db.Model(&model.ApiToken{}).
 		Where("created_at >= ?", model.ApiTokenUnixMillisecondsThreshold).
 		UpdateColumn("created_at", gorm.Expr("created_at / ?", 1000)).Error
+}
+
+// Keep restore state in its own schema so a full archive can replace application
+// schemas without dropping the admission barrier or depending on a local file.
+func migratePostgresRestoreState(conn *gorm.DB) error {
+	var exists bool
+	if err := conn.Raw("SELECT to_regnamespace(?) IS NOT NULL", PostgresMaintenanceSchema).Scan(&exists).Error; err != nil {
+		return err
+	}
+	if !exists {
+		if err := conn.Exec("CREATE SCHEMA IF NOT EXISTS " + PostgresMaintenanceSchema).Error; err != nil {
+			return err
+		}
+	}
+	return conn.Exec("CREATE TABLE IF NOT EXISTS " + postgresRestoreStateTable +
+		" (id smallint PRIMARY KEY CHECK (id = 1), app_schema text NOT NULL)").Error
 }
 
 func migrateApiTokenScopeAndExpiry() error {
@@ -3415,13 +3978,15 @@ func migrateApiTokenScopeAndExpiry() error {
 		Updates(map[string]any{"scope": model.ApiScopeAdmin, "expires_at": 0}).Error
 }
 
+var postgresStartupDelays = [...]time.Duration{0, 2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second}
+
 // openPostgresWithRetry retries the initial PostgreSQL connection with
 // backoff so a database that starts slower than the panel (or drops out
 // briefly) does not immediately kill the process and trip systemd's
 // restart loop. Every failed attempt logs the real driver error, which
 // used to be buried behind a generic startup failure.
 func openPostgresWithRetry(dsn string, c *gorm.Config) (*gorm.DB, error) {
-	delays := []time.Duration{0, 2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second}
+	delays := postgresStartupDelays
 	var lastErr error
 	for i, delay := range delays {
 		if delay > 0 {
@@ -3522,7 +4087,7 @@ func CloseDB() error {
 }
 
 func GetDB() *gorm.DB {
-	return db
+	return publishedDB.Load()
 }
 
 func IsNotFound(err error) bool {
@@ -3618,6 +4183,29 @@ func BackupSQLite(dstPath string) (err error) {
 			}
 		})
 	})
+}
+
+// ReadSQLiteInboundsAndSettings reads a panel database file that is not the live one,
+// so a restore can be judged before it replaces anything.
+func ReadSQLiteInboundsAndSettings(dbPath string) ([]*model.Inbound, []model.Setting, error) {
+	gdb, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		return nil, nil, err
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer sqlDB.Close()
+	var inbounds []*model.Inbound
+	if err := gdb.Order("id").Find(&inbounds).Error; err != nil {
+		return nil, nil, err
+	}
+	var settings []model.Setting
+	if err := gdb.Find(&settings).Error; err != nil {
+		return nil, nil, err
+	}
+	return inbounds, settings, nil
 }
 
 func ValidateSQLiteDB(dbPath string) error {

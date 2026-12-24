@@ -34,7 +34,7 @@ func InstanceFromInbound(ib *model.Inbound) (Instance, bool) {
 			PublicKey:      c.PublicKey,
 			PresharedKey:   c.PreSharedKey,
 			AllowedIPs:     c.AllowedIPs,
-			ForwardedPorts: c.ForwardedPorts,
+			ForwardedPorts: c.ForwardedPortsSpec(),
 		})
 	}
 	if len(peers) == 0 {
@@ -58,7 +58,7 @@ func InstanceFromInbound(ib *model.Inbound) (Instance, bool) {
 		PublicKey:             server.PublicKey,
 		Address:               addresses,
 		MTU:                   server.MTU,
-		Obfuscation:           server.Obfuscation(),
+		Obfuscation:           server.Obfuscation().canonicalRanges(), // rows saved before canonicalisation
 		Peers:                 peers,
 		ExternalInterface:     server.ExternalInterface,
 		IPv6Enabled:           server.IPv6Enabled,

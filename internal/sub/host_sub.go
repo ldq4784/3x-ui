@@ -11,6 +11,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/streamcompat"
 )
 
 // hostBinding is how a client's host binding applies to one inbound.
@@ -100,7 +101,7 @@ func (s *SubService) clientHostVariants(inbound *model.Inbound, client model.Cli
 	state, hosts := s.clientHostBinding(inbound, client)
 	switch state {
 	case hostBindingNone:
-		return all, false
+		return all, len(all) == 0
 	case hostBindingClosed:
 		return nil, true
 	}
@@ -112,35 +113,26 @@ func (s *SubService) clientHostVariants(inbound *model.Inbound, client model.Cli
 	return variants, len(variants) == 0
 }
 
-// hostEndpoints loads an inbound's enabled hosts for the given subscription
-// format ("raw"|"json"|"clash") and returns them as externalProxy-shaped maps so
-// the existing per-format renderers can fan out one link/proxy per host. Returns
-// nil when the inbound has no applicable host — the caller then uses the legacy
-// inbound/externalProxy path, preserving byte-identical output for zero-host
-// inbounds.
-func (s *SubService) hostEndpoints(inbound *model.Inbound, format string) []map[string]any {
-	var hosts []*model.Host
-	if s.hostsByInbound != nil {
-		hosts = s.hostsByInbound[inbound.Id]
-	} else if err := database.GetDB().
-		Where("inbound_id = ? AND is_disabled = ?", inbound.Id, false).
-		Order("sort_order asc, id asc").
-		Find(&hosts).Error; err != nil {
-		logger.Warning("SubService - hostEndpoints:", err)
-		return nil
-	}
+// hostEndpoints returns the externalProxy-shaped endpoints of the inbound's enabled hosts for format, nil without any;
+// closed reports that all of them are excluded from format, so the inbound renders nothing there.
+func (s *SubService) hostEndpoints(inbound *model.Inbound, format string) (eps []map[string]any, closed bool) {
+	hosts := s.hostsForInbound(inbound)
 	if len(hosts) == 0 {
-		return nil
+		return nil, false
 	}
 	defaultDest := s.resolveInboundAddress(inbound)
-	eps := make([]map[string]any, 0, len(hosts))
+	enabled := 0
 	for _, h := range hosts {
-		if h.IsDisabled || slices.Contains(h.ExcludeFromSubTypes, format) {
+		if h.IsDisabled {
+			continue
+		}
+		enabled++
+		if slices.Contains(h.ExcludeFromSubTypes, format) {
 			continue
 		}
 		eps = append(eps, s.hostEndpointMaps(h, defaultDest, inbound.Port)...)
 	}
-	return eps
+	return eps, enabled > 0 && len(eps) == 0
 }
 
 // hostEndpointMaps is one host's externalProxy entries: a CIDR address expands into RandomCount
@@ -518,7 +510,7 @@ func applyEndpointAllowInsecure(e ShareEndpoint, params map[string]string, secur
 // applyEndpointFinalMask merges a host's Final Mask into the raw link's fm
 // param, mirroring the applyHostStreamOverrides merge on the JSON/Clash path.
 func applyEndpointFinalMask(e ShareEndpoint, params map[string]string) {
-	if merged, ok := endpointFinalMask(e, params["fm"]); ok {
+	if merged, ok := endpointFinalMask(e, params["fm"], params["type"]); ok {
 		params["fm"] = merged
 	}
 }
@@ -526,12 +518,13 @@ func applyEndpointFinalMask(e ShareEndpoint, params map[string]string) {
 // applyEndpointFinalMaskObj is applyEndpointFinalMask for the VMess object form.
 func applyEndpointFinalMaskObj(e ShareEndpoint, obj map[string]any) {
 	baseFm, _ := obj["fm"].(string)
-	if merged, ok := endpointFinalMask(e, baseFm); ok {
+	network, _ := obj["net"].(string)
+	if merged, ok := endpointFinalMask(e, baseFm, network); ok {
 		obj["fm"] = merged
 	}
 }
 
-func endpointFinalMask(e ShareEndpoint, baseFm string) (string, bool) {
+func endpointFinalMask(e ShareEndpoint, baseFm, network string) (string, bool) {
 	if e.ep == nil {
 		return "", false
 	}
@@ -550,7 +543,9 @@ func endpointFinalMask(e ShareEndpoint, baseFm string) (string, bool) {
 			base = baseMap
 		}
 	}
-	return marshalFinalMask(mergeFinalMask(base, masks))
+	merged := mergeFinalMask(base, masks)
+	streamcompat.ReplaceRefusedValues(map[string]any{"network": network, "finalmask": merged})
+	return marshalFinalMask(merged)
 }
 
 // applyEndpointHostPathObj is applyEndpointHostPath for the VMess object form.

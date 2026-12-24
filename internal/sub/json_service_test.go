@@ -8,6 +8,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	wgutil "github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
+	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
 func hasDirectOutOutbound(svc *SubJsonService) bool {
@@ -105,11 +106,28 @@ func TestSubJsonServiceVisionFlowDisablesTCPMuxOnly(t *testing.T) {
 	if mux["enabled"] != true || mux["xudpConcurrency"] != float64(16) || mux["xudpProxyUDP443"] != "reject" {
 		t.Fatalf("vision outbound lost its XUDP settings: %#v", mux)
 	}
+	// xray-core 26.12.22 ignores mux and reads settings.multiplex (#7364), so clients get both.
+	multiplexOf := func(ob map[string]any) any {
+		settings, _ := ob["settings"].(map[string]any)
+		return settings["multiplex"]
+	}
+	wantVision := map[string]any{"xudpMaxInnerConns": float64(16), "xudpProxyUDP443": "reject"}
+	if got := multiplexOf(vision); !reflect.DeepEqual(got, wantVision) {
+		t.Fatalf("vision multiplex = %#v, want %#v", got, wantVision)
+	}
 
 	plain := decode([]byte(svc.genVless(&SubService{}, inbound, nil, model.Client{ID: "uuid-1"}, globalMux)))
 	mux, _ = plain["mux"].(map[string]any)
 	if mux == nil || mux["concurrency"] != float64(8) {
 		t.Fatalf("flow-less outbound must keep the global mux unchanged, got %#v", plain["mux"])
+	}
+	wantBoth := map[string]any{"maxInnerConns": float64(8), "xudpMaxInnerConns": float64(16), "xudpProxyUDP443": "reject"}
+	if got := multiplexOf(plain); !reflect.DeepEqual(got, wantBoth) {
+		t.Fatalf("flow-less multiplex = %#v, want %#v", got, wantBoth)
+	}
+	vmess := decode([]byte(svc.genVnext(&model.Inbound{Protocol: model.VMESS}, nil, model.Client{ID: "uuid-1"}, globalMux)))
+	if got := multiplexOf(vmess); !reflect.DeepEqual(got, wantBoth) {
+		t.Fatalf("vmess multiplex = %#v, want %#v", got, wantBoth)
 	}
 
 	noMux := decode([]byte(svc.genVless(&SubService{}, inbound, nil, model.Client{ID: "uuid-1", Flow: "xtls-rprx-vision"}, "")))
@@ -152,6 +170,19 @@ func TestSubJsonServiceInjectsGlobalFinalMask(t *testing.T) {
 	quic, _ := finalmask["quicParams"].(map[string]any)
 	if quic == nil || quic["congestion"] != "bbr" {
 		t.Fatalf("quicParams missing/wrong: %#v", finalmask["quicParams"])
+	}
+}
+
+// h2Params (xray-core 26.10.31, #7295) tunes the XHTTP server's HTTP/2; clients must not get it.
+func TestSubJsonServiceDropsXhttpServerOnlyH2Params(t *testing.T) {
+	svc := NewSubJsonService("", "", "", "", nil)
+	stream := svc.streamData(`{"network":"xhttp","security":"none","xhttpSettings":{"path":"/x","mode":"auto","h2Params":{"MaxConcurrentStreams":512}}}`, "")
+	xhttp, _ := stream["xhttpSettings"].(map[string]any)
+	if xhttp == nil || xhttp["path"] != "/x" {
+		t.Fatalf("xhttpSettings = %#v, want the inbound's path kept", stream["xhttpSettings"])
+	}
+	if h2, ok := xhttp["h2Params"]; ok {
+		t.Fatalf("xhttpSettings.h2Params = %#v, want the server-only key dropped", h2)
 	}
 }
 
@@ -308,33 +339,35 @@ func TestSubJsonServiceVmessFlattened(t *testing.T) {
 	}
 }
 
-// Shadowsocks/Trojan outbounds must use the standard "servers" array so older
-// bundled xray-cores (e.g. v2rayN) parse them; the flat top-level form only
-// works on very recent xray-core.
-func TestSubJsonServiceServerUsesServersArray(t *testing.T) {
-	trojan := &model.Inbound{Listen: "1.2.3.4", Port: 443, Protocol: model.Trojan, Settings: `{}`}
+// Xray 26.12.22 refuses the nested "servers"/"vnext" lists (#7505), so every
+// password protocol goes out flat, and the core itself must accept the result.
+func TestSubJsonServicePasswordOutboundsAreFlat(t *testing.T) {
 	client := model.Client{Password: "p4ss"}
-
-	settings := outboundSettings(t, NewSubJsonService("", "", "", "", nil).genServer(&SubService{}, trojan, nil, client, ""))
-	server := firstServer(settings)
-	if server == nil {
-		t.Fatalf("trojan outbound must use a servers array, got: %#v", settings)
-	}
-	if server["password"] != "p4ss" || server["address"] != "1.2.3.4" {
-		t.Fatalf("trojan server entry wrong: %#v", server)
-	}
-	if _, ok := server["method"]; ok {
-		t.Fatalf("trojan must not carry method: %#v", server)
-	}
-
-	ss := &model.Inbound{Listen: "1.2.3.4", Port: 443, Protocol: model.Shadowsocks, Settings: `{"method":"aes-256-gcm"}`}
-	ssSettings := outboundSettings(t, NewSubJsonService("", "", "", "", nil).genServer(&SubService{}, ss, nil, client, ""))
-	ssServer := firstServer(ssSettings)
-	if ssServer == nil {
-		t.Fatalf("shadowsocks outbound must use a servers array, got: %#v", ssSettings)
-	}
-	if ssServer["method"] != "aes-256-gcm" {
-		t.Fatalf("shadowsocks server entry must carry method: %#v", ssServer)
+	for _, tc := range []struct {
+		name    string
+		inbound *model.Inbound
+		want    map[string]any
+	}{
+		{
+			"trojan",
+			&model.Inbound{Listen: "10.0.0.4", Port: 443, Protocol: model.Trojan, Settings: `{}`},
+			map[string]any{"address": "10.0.0.4", "port": float64(443), "level": float64(8), "password": "p4ss"},
+		},
+		{
+			"shadowsocks",
+			&model.Inbound{Listen: "10.0.0.4", Port: 443, Protocol: model.Shadowsocks, Settings: `{"method":"aes-256-gcm"}`},
+			map[string]any{"address": "10.0.0.4", "port": float64(443), "level": float64(8), "password": "p4ss", "method": "aes-256-gcm"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := NewSubJsonService("", "", "", "", nil).genServer(&SubService{}, tc.inbound, nil, client, "")
+			if settings := outboundSettings(t, raw); !reflect.DeepEqual(settings, tc.want) {
+				t.Fatalf("settings = %#v, want %#v", settings, tc.want)
+			}
+			if err := xray.ValidateOutboundConfig(raw); err != nil {
+				t.Fatalf("core refuses the outbound: %v\n%s", err, raw)
+			}
+		})
 	}
 }
 
@@ -520,7 +553,7 @@ func TestSubJsonServiceWireguard(t *testing.T) {
 		AllowedIPs:   []string{"10.0.0.2/32", "fd00::2/128"},
 	}
 
-	raw := NewSubJsonService("", "", "", "", nil).genWireguard(inbound, client)
+	raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, nil, client)
 	if raw == nil {
 		t.Fatal("genWireguard returned nil for a valid wireguard client")
 	}
@@ -564,7 +597,7 @@ func TestSubJsonServiceWireguardNoKey(t *testing.T) {
 	inbound := &model.Inbound{Listen: "203.0.113.9", Port: 51820, Protocol: model.WireGuard, Settings: `{}`}
 	client := model.Client{Email: "user"}
 
-	if raw := NewSubJsonService("", "", "", "", nil).genWireguard(inbound, client); raw != nil {
+	if raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, nil, client); raw != nil {
 		t.Fatalf("genWireguard = %s, want nil for a keyless wireguard client", raw)
 	}
 }
@@ -583,5 +616,27 @@ func TestSubJsonServiceSkipsTUIC(t *testing.T) {
 		"sub.example.com",
 	); len(got) != 0 {
 		t.Fatalf("getConfig emitted %d unsupported TUIC Xray config(s)", len(got))
+	}
+}
+
+func TestGenWireguardOutboundCarriesFinalMask(t *testing.T) {
+	serverPriv, _, _ := wgutil.GenerateWireguardKeypair()
+	clientPriv, _, _ := wgutil.GenerateWireguardKeypair()
+	inbound := &model.Inbound{Listen: "203.0.113.9", Port: 51820, Protocol: model.WireGuard, Settings: `{"secretKey":"` + serverPriv + `"}`}
+	client := model.Client{Email: "user", PrivateKey: clientPriv, AllowedIPs: []string{"10.0.0.2/32"}}
+	stream := map[string]any{"finalmask": map[string]any{"udp": []any{map[string]any{"type": "salamander"}}}}
+	raw := NewSubJsonService("", "", "", "", nil).genWireguard(&SubService{}, inbound, stream, client)
+	var out struct {
+		StreamSettings struct {
+			Finalmask struct {
+				UDP []struct{ Type string } `json:"udp"`
+			} `json:"finalmask"`
+		} `json:"streamSettings"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.StreamSettings.Finalmask.UDP) != 1 || out.StreamSettings.Finalmask.UDP[0].Type != "salamander" {
+		t.Fatalf("outbound = %s, want salamander finalmask", raw)
 	}
 }

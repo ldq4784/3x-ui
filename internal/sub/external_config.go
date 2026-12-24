@@ -12,6 +12,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/link"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 )
 
 // externalLinkEntry is one client × external-link row resolved for a request.
@@ -36,6 +37,9 @@ type expandedLink struct {
 // getClientExternalLinksBySubId returns active rows with owner state attached.
 // Consumers keep inactive owners as metadata but omit their link values.
 func (s *SubService) getClientExternalLinksBySubId(subId string) ([]externalLinkEntry, error) {
+	if strings.TrimSpace(subId) == "" {
+		return nil, nil
+	}
 	db := database.GetDB()
 	var recs []model.ClientRecord
 	if err := db.Where("sub_id = ?", subId).Find(&recs).Error; err != nil {
@@ -67,6 +71,9 @@ func (s *SubService) getClientExternalLinksBySubId(subId string) ([]externalLink
 	out := make([]externalLinkEntry, 0, len(rows))
 	for _, r := range rows {
 		rec := byId[r.ClientId]
+		s.fetchObservation.add(service.SubscriptionFetchIdentity{
+			ClientID: rec.Id, Email: rec.Email, SubID: rec.SubID, Revision: rec.SnapshotRevision,
+		})
 		out = append(out, externalLinkEntry{
 			Kind:       r.Kind,
 			Value:      r.Value,
@@ -203,7 +210,8 @@ func parsedExternalOutbound(rawLink string) json_util.RawMessage {
 		return nil
 	}
 	ob["tag"] = "proxy"
-	b, err := json.MarshalIndent(ob, "", "  ")
+	// Compact: the response is indented once at the end, and each extra pass costs per level.
+	b, err := json.Marshal(ob)
 	if err != nil {
 		return nil
 	}

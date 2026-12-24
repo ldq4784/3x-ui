@@ -1,6 +1,6 @@
 import { cloneElement, useId } from 'react';
-import type { CSSProperties, ReactElement, ReactNode } from 'react';
-import { Controller } from 'react-hook-form';
+import type { AriaAttributes, CSSProperties, ReactElement, ReactNode } from 'react';
+import { useController, useWatch } from 'react-hook-form';
 import type { Control, ControllerProps, FieldValues, Path } from 'react-hook-form';
 import { Form } from 'antd';
 import { useTranslation } from 'react-i18next';
@@ -50,60 +50,60 @@ export function FormField<T extends FieldValues = FieldValues>({
   const dottedName = toDotted(name) as Path<T>;
   const generatedId = useId();
   const hintId = useId();
-  const childOwnProps = (children as ReactElement<{ id?: string; 'aria-describedby'?: string }>)
-    .props;
+  const errorId = `${generatedId}-error`;
+  const extraId = `${generatedId}-extra`;
+  const childOwnProps = (children as ReactElement<{ id?: string } & AriaAttributes>).props;
   const fieldId = childOwnProps.id ?? generatedId;
-  const describedBy = tooltip
-    ? [childOwnProps['aria-describedby'], hintId].filter(Boolean).join(' ')
+
+  const { field, fieldState } = useController({ control, name: dottedName, rules });
+  // useController falls back to its first value once the key leaves the form (a JSON edit
+  // drops it), so show what the form holds. Must follow it: it registers the default.
+  const stored: unknown = useWatch({ control, name: dottedName, exact: true });
+
+  const displayValue = transform?.input ? transform.input(stored) : stored;
+  const help = fieldState.error?.message
+    ? t(fieldState.error.message, { defaultValue: fieldState.error.message })
     : undefined;
+  const describedBy =
+    [childOwnProps['aria-describedby'], tooltip && hintId, extra && extraId, help && errorId]
+      .filter(Boolean)
+      .join(' ') || undefined;
+  const childProps: Record<string, unknown> = {
+    id: fieldId,
+    'aria-describedby': describedBy,
+    'aria-invalid': fieldState.invalid || childOwnProps['aria-invalid'],
+    [valueProp]: displayValue,
+    onChange: (...args: unknown[]) => {
+      const raw = normalizeAntdOnChange(args, valueProp);
+      const next = transform?.output ? transform.output(raw) : raw;
+      field.onChange(next);
+      onAfterChange?.(next);
+    },
+    onBlur: field.onBlur,
+    ref: field.ref,
+  };
 
   return (
-    <Controller
-      control={control}
-      name={dottedName}
-      rules={rules}
-      render={({ field, fieldState }) => {
-        const displayValue = transform?.input ? transform.input(field.value) : field.value;
-        const help = fieldState.error?.message
-          ? t(fieldState.error.message, { defaultValue: fieldState.error.message })
-          : undefined;
-        const childProps: Record<string, unknown> = {
-          id: fieldId,
-          [valueProp]: displayValue,
-          onChange: (...args: unknown[]) => {
-            const raw = normalizeAntdOnChange(args, valueProp);
-            const next = transform?.output ? transform.output(raw) : raw;
-            field.onChange(next);
-            onAfterChange?.(next);
-          },
-          onBlur: field.onBlur,
-          ref: field.ref,
-        };
-        if (describedBy) childProps['aria-describedby'] = describedBy;
-        return (
-          <Form.Item
-            label={label}
-            htmlFor={label ? fieldId : undefined}
-            tooltip={tooltip}
-            extra={extra}
-            required={required}
-            validateStatus={fieldState.error ? 'error' : undefined}
-            help={help}
-            noStyle={noStyle}
-            className={className}
-            style={style}
-          >
-            {cloneElement(children as ReactElement<Record<string, unknown>>, childProps)}
-            {/* The tooltip only opens on hover, so screen readers get its text as a description. */}
-            {tooltip && (
-              <span id={hintId} hidden>
-                {tooltip}
-              </span>
-            )}
-          </Form.Item>
-        );
-      }}
-    />
+    <Form.Item
+      label={label}
+      htmlFor={label ? fieldId : undefined}
+      tooltip={tooltip}
+      extra={extra ? <span id={extraId}>{extra}</span> : extra}
+      required={required}
+      validateStatus={fieldState.error ? 'error' : undefined}
+      help={help ? <span id={errorId}>{help}</span> : undefined}
+      noStyle={noStyle}
+      className={className}
+      style={style}
+    >
+      {cloneElement(children as ReactElement<Record<string, unknown>>, childProps)}
+      {/* The tooltip only opens on hover, so screen readers get its text as a description. */}
+      {tooltip && (
+        <span id={hintId} hidden>
+          {tooltip}
+        </span>
+      )}
+    </Form.Item>
   );
 }
 

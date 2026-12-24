@@ -11,6 +11,7 @@ import {
   ClusterOutlined,
   CodeOutlined,
   DatabaseOutlined,
+  DesktopOutlined,
   DiscordOutlined,
   GithubOutlined,
   HeartOutlined,
@@ -27,11 +28,14 @@ import {
   SettingOutlined,
   SunOutlined,
   TelegramFilled,
+  WechatOutlined,
 } from '@ant-design/icons';
 
+import { endPanelSession } from '@/api/inboundInvalidation';
 import { HttpUtil } from '@/utils';
 import { formatPanelVersion } from '@/lib/panel-version';
-import { pauseAnimationsUntilLeave, useTheme } from '@/hooks/useTheme';
+import { pauseAnimationsUntilLeave, themeModeKey, useTheme } from '@/hooks/useTheme';
+import type { ThemeMode } from '@/hooks/useTheme';
 import { useAllSettings } from '@/api/queries/useAllSettings';
 import { useCommandPalette } from '@/components/command-palette/useCommandPalette';
 import { PANEL_ROUTES } from '@/routes/panelRoutes';
@@ -100,24 +104,29 @@ function VersionBadge({ version, collapsed }: { version: string; collapsed?: boo
 
 function ThemeCycleButton({
   id,
+  mode,
   isDark,
   isUltra,
   onCycle,
   ariaLabel,
 }: {
   id: string;
+  mode: ThemeMode;
   isDark: boolean;
   isUltra: boolean;
   onCycle: () => void;
   ariaLabel: string;
 }) {
-  const icon = !isDark ? (
-    <SunOutlined aria-hidden />
-  ) : !isUltra ? (
-    <MoonOutlined aria-hidden />
-  ) : (
-    <MoonFilled aria-hidden />
-  );
+  const icon =
+    mode === 'system' ? (
+      <DesktopOutlined aria-hidden />
+    ) : !isDark ? (
+      <SunOutlined aria-hidden />
+    ) : !isUltra ? (
+      <MoonOutlined aria-hidden />
+    ) : (
+      <MoonFilled aria-hidden />
+    );
   return (
     <button
       id={id}
@@ -146,9 +155,13 @@ function saveSidebarPinned(pinned: boolean) {
   } catch {}
 }
 
-export default function AppSidebar() {
+export interface AppSidebarProps {
+  confirmLeave?: (action: () => void | Promise<void>) => void;
+}
+
+export default function AppSidebar({ confirmLeave }: AppSidebarProps = {}) {
   const { t } = useTranslation();
-  const { isDark, isUltra, toggleTheme, toggleUltra } = useTheme();
+  const { mode, isDark, isUltra, cycleTheme: advanceTheme } = useTheme();
   const { open: openCommandPalette } = useCommandPalette();
   const navigate = useNavigate();
   const { pathname, hash } = useLocation();
@@ -159,6 +172,28 @@ export default function AppSidebar() {
   const [hovered, setHovered] = useState(() => hoveredAcrossRemounts);
   const [pinned, setPinned] = useState(readSidebarPinned);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerTriggerRef = useRef<HTMLButtonElement>(null);
+  const drawerCloseRef = useRef<HTMLButtonElement>(null);
+  const restoreDrawerFocus = useRef(false);
+
+  const dismissDrawer = () => {
+    restoreDrawerFocus.current = true;
+    setDrawerOpen(false);
+  };
+
+  const afterDrawerChange = (open: boolean) => {
+    if (open) {
+      // The drawer initially focuses its wrapper; do not steal focus if the
+      // user has already moved to another control during the animation.
+      if (document.activeElement?.contains(drawerCloseRef.current)) {
+        drawerCloseRef.current?.focus({ preventScroll: true });
+      }
+    } else if (restoreDrawerFocus.current) {
+      restoreDrawerFocus.current = false;
+      drawerTriggerRef.current?.focus({ preventScroll: true });
+    }
+  };
+
   const railCollapsed = !hovered && !pinned;
   const railStyle = useMemo(
     () => ({ '--sider-rail': `${pinned ? SIDER_WIDTH : RAIL_WIDTH}px` }) as CSSProperties,
@@ -231,6 +266,11 @@ export default function AppSidebar() {
         label: t('pages.settings.discordSettings'),
       },
       {
+        key: '/settings#wechat',
+        icon: <WechatOutlined aria-hidden />,
+        label: t('pages.settings.wechatSettings'),
+      },
+      {
         key: '/settings#subscription',
         icon: <CloudServerOutlined aria-hidden />,
         label: t('pages.settings.subSettings'),
@@ -287,8 +327,12 @@ export default function AppSidebar() {
 
   const openSubmenu = settingsActive ? '/settings' : xrayActive ? '/xray' : null;
   const [openKeys, setOpenKeys] = useState<string[]>(() => (openSubmenu ? [openSubmenu] : []));
-  if (openSubmenu && !openKeys.includes(openSubmenu)) {
-    setOpenKeys([...openKeys, openSubmenu]);
+  const [prevOpenSubmenu, setPrevOpenSubmenu] = useState(openSubmenu);
+  if (openSubmenu !== prevOpenSubmenu) {
+    setPrevOpenSubmenu(openSubmenu);
+    if (openSubmenu && !openKeys.includes(openSubmenu)) {
+      setOpenKeys([...openKeys, openSubmenu]);
+    }
   }
 
   const toMenuItems = useCallback(
@@ -317,15 +361,23 @@ export default function AppSidebar() {
   );
 
   const openLink = useCallback(
-    async (key: string) => {
+    (key: string) => {
       if (key === LOGOUT_KEY) {
-        await HttpUtil.post('/logout');
-        window.location.href = window.X_UI_BASE_PATH || '/';
+        const logout = async () => {
+          endPanelSession();
+          await HttpUtil.post('/logout');
+          window.location.href = window.X_UI_BASE_PATH || '/';
+        };
+        if (confirmLeave) {
+          confirmLeave(logout);
+        } else {
+          void logout();
+        }
         return;
       }
       navigate(key);
     },
-    [navigate],
+    [confirmLeave, navigate],
   );
 
   const onMenuClick = useCallback<NonNullable<MenuProps['onClick']>>(
@@ -338,18 +390,12 @@ export default function AppSidebar() {
   const cycleTheme = useCallback(
     (id: string) => {
       pauseAnimationsUntilLeave(id);
-      if (!isDark) {
-        toggleTheme();
-        if (isUltra) toggleUltra();
-      } else if (!isUltra) {
-        toggleUltra();
-      } else {
-        toggleUltra();
-        toggleTheme();
-      }
+      advanceTheme();
     },
-    [isDark, isUltra, toggleTheme, toggleUltra],
+    [advanceTheme],
   );
+
+  const themeLabel = `${t('menu.theme')}: ${t(themeModeKey(mode, isUltra))}`;
 
   return (
     <div
@@ -385,10 +431,11 @@ export default function AppSidebar() {
               <DonateButton ariaLabel={t('menu.donate') || 'Donate'} />
               <ThemeCycleButton
                 id="theme-cycle"
+                mode={mode}
                 isDark={isDark}
                 isUltra={isUltra}
                 onCycle={() => cycleTheme('theme-cycle')}
-                ariaLabel={t('menu.theme')}
+                ariaLabel={themeLabel}
               />
             </div>
           )}
@@ -422,7 +469,9 @@ export default function AppSidebar() {
           mode="inline"
           selectedKeys={[selectedKey]}
           openKeys={railCollapsed ? undefined : openKeys}
-          onOpenChange={(keys) => setOpenKeys(keys as string[])}
+          onOpenChange={(keys) => {
+            if (!railCollapsed) setOpenKeys(keys as string[]);
+          }}
           className="sider-nav"
           items={toMenuItems(navItems)}
           onClick={onMenuClick}
@@ -444,6 +493,9 @@ export default function AppSidebar() {
         placement="left"
         closable={false}
         open={drawerOpen}
+        aria-label={t('commandPalette.navigation')}
+        focusable={{ focusTriggerAfterClose: false }}
+        afterOpenChange={afterDrawerChange}
         rootClassName={currentTheme}
         size="min(82vw, 320px)"
         styles={{
@@ -451,7 +503,7 @@ export default function AppSidebar() {
           body: { padding: 0, display: 'flex', flexDirection: 'column', height: '100%' },
           header: { display: 'none' },
         }}
-        onClose={() => setDrawerOpen(false)}
+        onClose={dismissDrawer}
       >
         <div className="drawer-header">
           <div className="brand-block">
@@ -462,16 +514,18 @@ export default function AppSidebar() {
             <DonateButton ariaLabel={t('menu.donate') || 'Donate'} />
             <ThemeCycleButton
               id="theme-cycle-drawer"
+              mode={mode}
               isDark={isDark}
               isUltra={isUltra}
               onCycle={() => cycleTheme('theme-cycle-drawer')}
-              ariaLabel={t('menu.theme')}
+              ariaLabel={themeLabel}
             />
             <button
+              ref={drawerCloseRef}
               className="drawer-close"
               type="button"
               aria-label={t('close')}
-              onClick={() => setDrawerOpen(false)}
+              onClick={dismissDrawer}
             >
               <CloseOutlined aria-hidden />
             </button>
@@ -527,10 +581,15 @@ export default function AppSidebar() {
 
       {!drawerOpen && (
         <button
+          ref={drawerTriggerRef}
           className="drawer-handle"
           type="button"
           aria-label={t('menu.openMenu')}
-          onClick={() => setDrawerOpen(true)}
+          aria-haspopup="dialog"
+          onClick={() => {
+            restoreDrawerFocus.current = false;
+            setDrawerOpen(true);
+          }}
         >
           <MenuOutlined aria-hidden />
         </button>
